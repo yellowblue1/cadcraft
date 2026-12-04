@@ -65,15 +65,26 @@ fn origin_tags(record: usize, print: &str) -> Vec<RawTag> {
     ]
 }
 
-/// The Jw_cad record `e` came from, while it is as it was read.
-pub fn origin(e: &Entity) -> Option<usize> {
+/// An entity's origin mark: the record it was read from and its fingerprint as read.
+struct Mark<'a> {
+    at: usize,
+    record: usize,
+    print: &'a str,
+}
+
+fn mark(e: &Entity) -> Option<Mark<'_>> {
     let tags = &e.common.xdata;
     let at = tags.iter().position(|t| t.code == 1001 && t.value == ORIGIN_APP)?;
     let record = tags.get(at + 1).filter(|t| t.code == 1071)?.value.parse().ok()?;
-    let print = &tags.get(at + 2).filter(|t| t.code == 1000)?.value;
+    Some(Mark { at, record, print: &tags.get(at + 2).filter(|t| t.code == 1000)?.value })
+}
+
+/// The Jw_cad record `e` came from, while it is as it was read.
+pub fn origin(e: &Entity) -> Option<usize> {
+    let m = mark(e)?;
     let mut bare = e.clone();
-    bare.common.xdata.drain(at..at + 3);
-    (fingerprint(&bare) == *print).then_some(record)
+    bare.common.xdata.drain(m.at..m.at + 3);
+    (fingerprint(&bare) == m.print).then_some(m.record)
 }
 
 /// An empty Jw_cad drawing with the settings of a new one.
@@ -237,10 +248,69 @@ fn line(base: &Value, a: (f64, f64), b: (f64, f64)) -> Value {
     json!({"type": "LINE", "base": base, "start_x": a.0, "start_y": a.1, "end_x": b.0, "end_y": b.1})
 }
 
+/// The part of a record as read that a record of `kind` written anew stands for: the record
+/// itself, or the member of a dimension.
+fn source_part<'a>(source: &'a Value, kind: &Value) -> Option<&'a Value> {
+    if source["type"] == *kind {
+        return Some(source);
+    }
+    if source["type"] != "DIMENSION" {
+        return None;
+    }
+    match kind.as_str()? {
+        "TEXT" => Some(&source["text"]),
+        "LINE" => Some(&source["line"]),
+        "POINT" => source["aux_points"].get(0),
+        _ => None,
+    }
+}
+
 /// The Jw_cad records an entity is written as anew; `None` for one Jw_cad cannot hold (the
-/// caller explodes those first).
-fn records(t: &Tables, e: &Entity) -> Option<Vec<Value>> {
-    let base = t.base(e);
+/// caller explodes those first). An entity changed from a record (or a dimension's member) of the
+/// same type keeps what the drawing cannot say about it: its width and attribute flags, and a
+/// text's anchor, font, spacing, dimension value settings, and its size and type while its size is
+/// unchanged from `as_read`, the entity that record was read as.
+fn records(t: &Tables, e: &Entity, source: Option<&Value>, as_read: Option<&Entity>) -> Option<Vec<Value>> {
+    let mut out = new_records(t, e)?;
+    for record in &mut out {
+        writable_angles(record);
+        if let Some(part) = source.and_then(|s| source_part(s, &record["type"])) {
+            for key in ["pen_width", "flag"] {
+                record["base"][key] = part["base"][key].clone();
+            }
+            if record["type"] == "TEXT" {
+                record["base"]["pen_style"] = part["base"]["pen_style"].clone();
+                for key in ["spacing", "font_name"] {
+                    record[key] = part[key].clone();
+                }
+                let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
+                // A text read back has a width factor fitted to its end point, not Jw_cad's character width.
+                let unresized = match (&e.kind, as_read.map(|r| &r.kind)) {
+                    (EntityKind::Text(now), Some(EntityKind::Text(was))) => same(now.height, was.height) && same(now.width_factor, was.width_factor),
+                    _ => false,
+                };
+                let text_type = part["text_type"].as_u64().unwrap_or(0);
+                if unresized {
+                    for key in ["size_x", "size_y", "text_type"] {
+                        record[key] = part[key].clone();
+                    }
+                } else {
+                    // A preset (1..10) names its size: a text resized keeps only its style.
+                    record["text_type"] = json!(text_type - text_type % 10000);
+                }
+            }
+        }
+        writable_base(record);
+    }
+    Some(out)
+}
+
+fn new_records(t: &Tables, e: &Entity) -> Option<Vec<Value>> {
+    let mut base = t.base(e);
+    if matches!(e.kind, EntityKind::Text(_)) {
+        // A text's pen style is its anchor: its linetype would name some other anchor.
+        base["pen_style"] = json!(1);
+    }
     Some(match &e.kind {
         EntityKind::Line(l) => vec![line(&base, (l.a.x, l.a.y), (l.b.x, l.b.y))],
         EntityKind::Circle(c) => vec![arc(&base, (c.center.x, c.center.y), c.radius, 0.0, TAU, 0.0, 1.0)],
@@ -288,8 +358,9 @@ fn records(t: &Tables, e: &Entity) -> Option<Vec<Value>> {
     })
 }
 
-/// The attributes of a record as read that ezjww's writer cannot write yet (curve groups, flags
-/// other than the dimension ones) are dropped, so the record keeps its geometry and the rest.
+/// The attributes of a record that ezjww's writer cannot write yet (curve groups, solid flags, marker points,
+/// dimension value settings that contradict themselves) are dropped, so the record keeps its
+/// geometry and the rest.
 fn writable_base(record: &mut Value) {
     let kind = record["type"].as_str().unwrap_or_default().to_string();
     writable_base_as(record, &kind);
@@ -328,24 +399,22 @@ fn writable_angles(record: &mut Value) {
 }
 
 fn writable_base_as(record: &mut Value, kind: &str) {
-    let allowed: &[u64] = match kind {
-        "TEXT" => &[0, 0x10, 0x4000, 0x4010],
-        "POINT" => &[0, 0x40],
-        _ => &[0, 0x2000],
-    };
     if let Some(base) = record.get_mut("base").and_then(Value::as_object_mut) {
         base.insert("group".into(), json!(0));
-        if matches!(kind, "TEXT" | "POINT") {
+        if matches!(kind, "SOLID" | "CIRCLE_SOLID") {
+            base.insert("flag".into(), json!(0));
+        }
+        let style = base.get("pen_style").and_then(Value::as_u64).unwrap_or(1);
+        if kind == "POINT" || (kind == "TEXT" && !(1..=9).contains(&style)) {
             base.insert("pen_style".into(), json!(1));
         }
         if kind == "TEXT" {
+            // A text's width is its dimension value settings, which only a dimension value holds.
             let flag = base.get("flag").and_then(Value::as_u64).unwrap_or(0);
-            let width = base.get("pen_width").and_then(Value::as_u64).unwrap_or(0) & 0x3ffa;
-            let writable = flag & 0x4010 != 0 && width & 0x300 != 0x300 && width & 0xc00 != 0xc00;
-            base.insert("pen_width".into(), json!(if writable { width } else { 0 }));
-        }
-        if !base.get("flag").and_then(Value::as_u64).is_some_and(|f| allowed.contains(&f)) {
-            base.insert("flag".into(), json!(0));
+            let width = base.get("pen_width").and_then(Value::as_u64).unwrap_or(0);
+            if flag & 0x4010 == 0 || width & 0x300 == 0x300 || width & 0xc00 == 0xc00 {
+                base.insert("pen_width".into(), json!(0));
+            }
         }
     }
     for (member, as_kind) in [("line", "LINE"), ("text", "TEXT")] {
@@ -389,11 +458,20 @@ pub fn write(d: &Drawing) -> Result<Vec<u8>> {
     let originals = dto.get("entities").and_then(Value::as_array).cloned().unwrap_or_default();
     let t = tables(&source);
     let counts = entity_counts(&source);
+    // Marks travel with copies, also into other drawings: only a mark this drawing's own records
+    // gave names one of them.
+    let read_here: std::collections::HashMap<(usize, String), std::sync::Arc<Entity>> = match d.jww_source.as_deref() {
+        Some(bytes) => read(bytes)?.model.iter().filter_map(|e| mark(e).map(|m| ((m.record, m.print.to_string()), e.clone()))).collect(),
+        None => Default::default(),
+    };
+    let as_read = |e: &Entity| mark(e).and_then(|m| read_here.get(&(m.record, m.print.to_string())));
+    let ours = |e: &Entity| as_read(e).and(mark(e)).map(|m| m.record);
+    let origin_here = |e: &Entity| ours(e).and(origin(e));
 
     let model: Vec<&Entity> = d.model.iter().map(|e| e.as_ref()).collect();
     let mut present = vec![0usize; counts.len()];
     for e in &model {
-        if let Some(r) = origin(e).filter(|r| *r < counts.len()) {
+        if let Some(r) = origin_here(e).filter(|r| *r < counts.len()) {
             present[r] += 1;
         }
     }
@@ -417,13 +495,14 @@ pub fn write(d: &Drawing) -> Result<Vec<u8>> {
         .collect();
     let mut seen = vec![0usize; counts.len()];
     for e in model {
-        if let Some(r) = origin(e).filter(|r| kept.get(*r).copied().unwrap_or(false)) {
+        if let Some(r) = origin_here(e).filter(|r| kept.get(*r).copied().unwrap_or(false)) {
             seen[r] += 1;
             if seen[r] <= counts[r] {
                 continue;
             }
         }
-        if let Some(r) = records(&t, e) {
+        let source = ours(e).and_then(|r| originals.get(r));
+        if let Some(r) = records(&t, e, source, as_read(e).map(|r| r.as_ref())) {
             entities.extend(r);
         }
     }
